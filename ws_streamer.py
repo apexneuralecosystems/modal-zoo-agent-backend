@@ -39,6 +39,7 @@ from rtsp_common import AV_OPTS as _AV_OPTS
 from rtsp_common import nvr_now as _nvr_now
 from rtsp_common import redact as _redact
 from rtsp_common import to_near_live_url as _to_near_live_url
+import mediamtx_manager
 from webrtc_streamer import WebRTCStreamerManager
 
 # Silence OpenCV's logger too (we still import cv2 for imencode in probe/snapshot).
@@ -129,6 +130,11 @@ def _probe_rtsp(url: str, timeout_s: float = 10.0, near_live_delay: Optional[int
     return result
 
 
+# A snapshot through MediaMTX gets at most this long, so a direct try still fits in the
+# 10 s budget (the cloud waits 12 s) if MediaMTX can't give a frame.
+SNAPSHOT_MEDIAMTX_BUDGET_S = 6.5
+
+
 def _capture_snapshot(url: str, timeout_s: float = 10.0, near_live_delay: Optional[int] = None,
                       max_width: int = 640) -> dict:
     """Grab ONE frame from the camera and return it as a base64 JPEG.
@@ -144,14 +150,52 @@ def _capture_snapshot(url: str, timeout_s: float = 10.0, near_live_delay: Option
     The cloud base64-decodes image_b64 and uploads the bytes to S3 (the agent
     never holds S3 credentials).
     """
-    out: dict = {"done": False}
     started = time.monotonic()
-    open_url = _to_near_live_url(url, near_live_delay) if near_live_delay else url
+    deadline = started + timeout_s
+    # Through MediaMTX when it's running, so a snapshot of a camera the models are
+    # already reading costs no extra NVR connection. Near-live gets a short-lived
+    # session path that is removed as soon as the frame is grabbed.
+    session = None
+    nl_url = _to_near_live_url(url, near_live_delay) if near_live_delay else url
+    m = mediamtx_manager.get_manager()
+    method = "direct"
+    if nl_url != url:
+        open_url = nl_url
+        if m is not None:
+            open_url, method, session = m.route_near_live(nl_url, "snapshot", camera_url=url)
+    else:
+        open_url, method = mediamtx_manager.route(url, kind="snapshot")
+
+    def _release() -> None:
+        if session and m is not None:
+            m.release(session)
+
+    budget = deadline - time.monotonic()
+    if method == "mediamtx" and not session:
+        # Leave time for the direct safety net below (a direct one-frame grab takes ~1-2 s).
+        budget = min(budget, SNAPSHOT_MEDIAMTX_BUDGET_S)
+    result = _grab_one_frame(open_url, budget, max_width, on_done=_release)
+    if not result.get("ok") and method == "mediamtx":
+        if session and m is not None:
+            m.note_near_live_failed(url)   # next near-live snapshots of this camera go direct
+        # Safety net: MediaMTX couldn't give a frame -> try the camera directly (as before
+        # MediaMTX), if there's time left.
+        if deadline - time.monotonic() >= 2.0:
+            log.info("snapshot via MediaMTX failed (%s) — trying the camera directly", result.get("error"))
+            result = _grab_one_frame(nl_url, deadline - time.monotonic(), max_width)
+    result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+    return result
+
+
+def _grab_one_frame(open_url: str, budget_s: float, max_width: int, on_done=None) -> dict:
+    """Open open_url and return ONE frame as a base64 JPEG within budget_s seconds."""
+    out: dict = {"done": False}
+    budget_s = max(0.5, budget_s)
 
     def _worker() -> None:
         container = None
         try:
-            container = av.open(open_url, options=_AV_OPTS, timeout=min(timeout_s, _AV_OPEN_TIMEOUT_S))
+            container = av.open(open_url, options=_AV_OPTS, timeout=min(budget_s, _AV_OPEN_TIMEOUT_S))
             vstream = next((s for s in container.streams if s.type == "video"), None)
             if vstream is None:
                 out.update(done=True, ok=False, error="no video stream")
@@ -189,16 +233,15 @@ def _capture_snapshot(url: str, timeout_s: float = 10.0, near_live_delay: Option
                     container.close()
             except Exception:
                 pass
+            if on_done is not None:
+                on_done()
 
     t = threading.Thread(target=_worker, name="snapshot", daemon=True)
     t.start()
-    t.join(timeout=timeout_s)
-    elapsed_ms = int((time.monotonic() - started) * 1000)
+    t.join(timeout=budget_s)
     if not out.get("done"):
-        return {"ok": False, "error": "timeout opening stream", "elapsed_ms": elapsed_ms}
-    result = {k: v for k, v in out.items() if k != "done"}
-    result["elapsed_ms"] = elapsed_ms
-    return result
+        return {"ok": False, "error": "timeout opening stream"}
+    return {k: v for k, v in out.items() if k != "done"}
 
 
 # RTSP capture + video encoding for live preview now live in webrtc_streamer.py

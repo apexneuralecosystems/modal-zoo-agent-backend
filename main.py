@@ -26,6 +26,7 @@ from config_loader import load_config, setup_logging
 from discovery import start_discovery
 from heartbeat import start_heartbeat
 from log_shipper import start_log_shipper
+from mediamtx_manager import start_mediamtx
 from poller import start_poller
 from register import register
 from telemetry import start_telemetry
@@ -145,12 +146,19 @@ def main() -> int:
     start_discovery(api, stop_event, interval_idle_s=15, interval_active_s=15)
     start_log_shipper(api, cfg["log_dir"], stop_event)
     start_telemetry(api, stop_event)
+    # One camera connection per camera: models, heatmap, live view and snapshots read
+    # through a local MediaMTX. Started BEFORE live view and the job poller so their
+    # first readers can use it; if MediaMTX is missing/down they go direct (old way).
+    mtx = start_mediamtx(cfg, stop_event, get_download=api.get_mediamtx_download)
     start_ws_streamer(cfg["server_url"], cfg["secret_token"], stop_event)
     start_commands(api, cfg, stop_event)
     _start_cache_pruner(cfg, stop_event)
     poller_thread, _ = start_poller(api, cfg, stop_event)
 
     poller_thread.join()
+    # MediaMTX's supervisor is a daemon thread, which may not get to clean up before
+    # the process exits — stop MediaMTX here so it never outlives the agent.
+    mtx.stop()
     log.info("agent stopped")
     return 0
 

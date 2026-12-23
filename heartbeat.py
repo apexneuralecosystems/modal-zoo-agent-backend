@@ -6,6 +6,7 @@ import threading
 
 from agent_paths import running_version
 from api_client import ApiClient
+import mediamtx_manager
 from net_utils import local_ip
 
 log = logging.getLogger("agent.heartbeat")
@@ -28,6 +29,18 @@ def _next_interval(current_interval: float, base_interval: float, failed: bool) 
     if not failed:
         return base_interval
     return min(current_interval * BACKOFF_MULTIPLIER, MAX_BACKOFF_INTERVAL_S)
+
+
+def _streams_status() -> dict:
+    """Never raises — a status problem must not break the heartbeat (the rollback
+    watchdog depends on heartbeats succeeding)."""
+    try:
+        m = mediamtx_manager.get_manager()
+        if m is None:
+            return {"mode": "direct", "state": "not started", "cameras": []}
+        return m.status()
+    except Exception as e:
+        return {"mode": "direct", "state": "status error", "reason": str(e)[:200], "cameras": []}
 
 
 def start_heartbeat(
@@ -54,6 +67,9 @@ def start_heartbeat(
                     # VERSION file in CODE_DIR), not a static config value — this
                     # is how the cloud and the rollback watchdog observe a swap.
                     "agent_version": running_version(),
+                    # How cameras are opened: "mediamtx" (one shared connection per
+                    # camera) or "direct" (normal), plus each camera's method.
+                    "streams": _streams_status(),
                 })
                 # First successful beat after boot signals the watchdog the new
                 # version is alive and reachable.

@@ -32,7 +32,8 @@ import requests
 # state that lives at the agent root and survives version swaps, or dev-only.
 EXCLUDE_DIR_PARTS = {
     "versions", "logs", "models_cache", "scripts_cache",
-    "__pycache__", ".pytest_cache", ".ruff_cache", ".git", "docs", "venv",
+    "__pycache__", ".pytest_cache", ".ruff_cache", ".git", "docs", "venv", ".venv",
+    "tools",  # MediaMTX program + its config (downloaded per device, never shipped)
 }
 EXCLUDE_FILES = {"config.json", "current_version", "last_good"}
 

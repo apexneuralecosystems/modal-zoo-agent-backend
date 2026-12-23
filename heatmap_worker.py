@@ -10,6 +10,7 @@ import datetime as _dt
 import logging
 import os
 import tempfile
+import threading
 import time
 
 # Set FFmpeg socket timeouts BEFORE importing cv2 (same as worker.py) so a
@@ -52,6 +53,90 @@ def due_to_upload(last_upload_ts: float, now_ts: float, interval_minutes: int) -
     return (now_ts - last_upload_ts) >= interval_minutes * 60
 
 
+RECONNECT_MIN_S = 1     # first wait after the camera is lost / can't be opened
+RECONNECT_MAX_S = 30    # waits double up to this
+
+
+class _FrameReader:
+    """Reads the camera in its own thread and keeps ONLY the newest frame.
+
+    Why: people detection on every frame is slower than live video. Reading and
+    detecting in one loop made the worker fall behind; the camera (or MediaMTX)
+    then cut the slow connection, and the old loop kept reading the dead
+    connection forever (no reconnect, no heatmap, CPU spinning). Here the
+    connection is always read at full speed, the detector takes the newest frame
+    when it's ready, and a lost / unopenable camera is reconnected with backoff
+    (1 s, 2 s, 4 s ... 30 s) -- the same way worker.py does.
+    """
+
+    def __init__(self, open_stream, url: str, cam: str):
+        self._open = open_stream
+        self._url = url
+        self._cam = cam
+        self._cond = threading.Condition()
+        self._frame = None
+        self._seq = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="heatmap-reader", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        backoff = RECONNECT_MIN_S
+        was_connected = False
+        while not self._stop.is_set():
+            cap = None
+            got_frames = False
+            try:
+                cap = self._open(self._url)
+                opened = getattr(cap, "isOpened", lambda: True)()
+                while opened and not self._stop.is_set():
+                    try:
+                        ok, frame = cap.read()
+                    except Exception:
+                        ok, frame = False, None
+                    if not ok or frame is None:
+                        break
+                    if not got_frames:
+                        got_frames = True
+                        log.info("heatmap[%s]: camera connected", self._cam)
+                    with self._cond:
+                        self._frame = frame
+                        self._seq += 1
+                        self._cond.notify_all()
+            except Exception as e:
+                log.warning("heatmap[%s]: camera error: %s", self._cam, e)
+            finally:
+                if cap is not None:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+            if self._stop.is_set():
+                break
+            if got_frames:
+                backoff = RECONNECT_MIN_S      # it worked until now: reconnect quickly
+            if got_frames or was_connected:
+                log.warning("heatmap[%s]: lost the camera — reconnecting in %ss", self._cam, backoff)
+            else:
+                log.warning("heatmap[%s]: cannot open the camera — retrying in %ss", self._cam, backoff)
+            was_connected = got_frames
+            self._stop.wait(backoff)
+            backoff = min(RECONNECT_MAX_S, backoff * 2)
+
+    def latest(self, after_seq: int, timeout: float):
+        """(seq, frame) of a frame newer than after_seq, or (after_seq, None) after timeout."""
+        with self._cond:
+            if self._seq <= after_seq:
+                self._cond.wait(timeout)
+            if self._seq <= after_seq:
+                return after_seq, None
+            return self._seq, self._frame
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=10)
+
+
 def _npy_path(cam: str, day: str) -> str:
     return os.path.join(tempfile.gettempdir(), f"heatmap_{cam}_{day}.npy")
 
@@ -81,12 +166,25 @@ def run_heatmap(job, stop_flag, *, open_stream, upload_jpg, upload_npy, download
     model_path = download_model(job["model_presigned_url"])
     brain = load_brain(job, download_brain=(download_brain or (lambda u: u)))
 
-    cap = open_stream(job["rtsp_url"])
-    ok, frame = cap.read()
-    if not ok or frame is None:
-        log.warning("heatmap[%s]: could not read first frame; aborting", cam)
-        cap.release()
-        return
+    reader = _FrameReader(open_stream, job["rtsp_url"], cam)
+    try:
+        _run_loop(job, stop_flag, reader, cam, interval, conf, dwell_seconds, move_frac,
+                  model_path, brain, upload_jpg, upload_npy)
+    finally:
+        reader.stop()
+
+
+def _run_loop(job, stop_flag, reader, cam, interval, conf, dwell_seconds, move_frac,
+              model_path, brain, upload_jpg, upload_npy):
+    # Wait for the first frame. A camera that can't be reached is retried by the
+    # reader (with backoff) instead of exiting -- the old exit made the agent
+    # respawn the worker (and reload the model) every ~20 s for an offline camera.
+    seq, frame = 0, None
+    while frame is None:
+        if stop_flag.is_set():
+            log.info("heatmap[%s]: stopped before the camera answered", cam)
+            return
+        seq, frame = reader.latest(seq, timeout=1.0)
 
     h, w = frame.shape[:2]
     brain.setup({
@@ -111,9 +209,14 @@ def run_heatmap(job, stop_flag, *, open_stream, upload_jpg, upload_npy, download
 
     log.info("heatmap[%s]: started (%dx%d, interval=%dm)", cam, w, h, interval)
     while not stop_flag.is_set():
-        ok, frame = cap.read()
-        if not ok or frame is None:
+        # Newest frame only (older ones are skipped, so the worker never falls
+        # behind live video). None = no new frame yet / camera reconnecting.
+        seq, frame = reader.latest(seq, timeout=1.0)
+        if frame is None:
             continue
+        if frame.shape[:2] != (h, w):
+            # Camera came back with another resolution: keep the heatmap's size.
+            frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
         now = time.time()
         dt = now - prev_t
         prev_t = now
@@ -172,7 +275,6 @@ def run_heatmap(job, stop_flag, *, open_stream, upload_jpg, upload_npy, download
 
     # final flush on stop so the latest dwell isn't lost
     _flush(cam, day, hm, background, upload_jpg, upload_npy)
-    cap.release()
     log.info("heatmap[%s]: stopped", cam)
 
 

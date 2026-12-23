@@ -42,6 +42,7 @@ from rtsp_common import AV_OPEN_TIMEOUT_S as _AV_OPEN_TIMEOUT_S
 from rtsp_common import AV_OPTS as _AV_OPTS
 from rtsp_common import redact as _redact
 from rtsp_common import to_near_live_url as _to_near_live_url
+import mediamtx_manager
 
 log = logging.getLogger("agent.webrtc")
 
@@ -90,10 +91,13 @@ class _RtspVideoTrack(VideoStreamTrack):
     is most recent, matching the same "drop stale frames, stay live" design
     the old JPEG streamer used (see ws_streamer.py's pacing comment)."""
 
-    def __init__(self, rtsp_url: str, near_live_delay: Optional[int]):
+    def __init__(self, rtsp_url: str, near_live_delay: Optional[int], camera_id: Optional[str] = None):
         super().__init__()
         self.rtsp_url = rtsp_url
         self.near_live_delay = near_live_delay
+        self.camera_id = camera_id
+        self._session: Optional[str] = None  # current near-live MediaMTX path, if any
+        self._nl_direct = False  # near-live via MediaMTX failed once -> direct for this viewing
         self._stop = threading.Event()
         self._frame_lock = threading.Lock()
         self._latest: Optional[np.ndarray] = None
@@ -104,13 +108,54 @@ class _RtspVideoTrack(VideoStreamTrack):
     def stop_capture(self) -> None:
         self._stop.set()
 
+    def _pick_url(self) -> str:
+        """Link to open for this attempt.
+        Live: the camera's shared MediaMTX path (the same one the models use).
+        Near-live: the start time is recomputed on EVERY (re)connect, so each attempt
+        gets its own fresh MediaMTX path (kept in self._session, released after).
+        Direct when MediaMTX isn't running."""
+        self._release_session()
+        if self.near_live_delay:
+            nl_url = _to_near_live_url(self.rtsp_url, self.near_live_delay)
+            if nl_url != self.rtsp_url:  # a real near-live (playback) link
+                m = mediamtx_manager.get_manager()
+                if m is None or self._nl_direct:
+                    return nl_url
+                local, _method, self._session = m.route_near_live(nl_url, self.camera_id or "unknown",
+                                                                  camera_url=self.rtsp_url)
+                return local
+        local, _method = mediamtx_manager.route(self.rtsp_url, camera_id=self.camera_id, kind="live")
+        return local
+
+    def _release_session(self) -> None:
+        session, self._session = self._session, None
+        m = mediamtx_manager.get_manager()
+        if session and m is not None:
+            m.release(session)
+
     def _capture_loop(self) -> None:
+        try:
+            self._capture_attempts()
+        finally:
+            self._release_session()  # viewing stopped -> drop the near-live session
+
+    def _capture_attempts(self) -> None:
         backoff = 3.0
         while not self._stop.is_set():
-            open_url = _to_near_live_url(self.rtsp_url, self.near_live_delay) if self.near_live_delay else self.rtsp_url
+            open_url = self._pick_url()
             try:
                 container = av.open(open_url, options=_AV_OPTS, timeout=_AV_OPEN_TIMEOUT_S)
             except Exception as e:
+                if self._session is not None and not self._nl_direct:
+                    # Near-live (recorded playback) through MediaMTX didn't open: the camera's
+                    # playback link may not suit MediaMTX. Same as before MediaMTX: go direct.
+                    self._nl_direct = True
+                    log.warning("webrtc capture: near-live via MediaMTX failed (%s) — direct for this viewing", e)
+                    m = mediamtx_manager.get_manager()
+                    if m is not None:
+                        m.note_near_live_failed(self.rtsp_url)
+                    self._release_session()
+                    continue
                 log.warning("webrtc capture: open failed (%s), retry in %.0fs", e, backoff)
                 if self._stop.wait(backoff):
                     return
@@ -126,7 +171,8 @@ class _RtspVideoTrack(VideoStreamTrack):
                         return
                     continue
                 vstream.thread_type = "AUTO"
-                log.info("webrtc capture: started cam-url=%s codec=%s", _redact(self.rtsp_url), vstream.codec_context.name)
+                log.info("webrtc capture: started cam-url=%s opened=%s codec=%s",
+                         _redact(self.rtsp_url), _redact(open_url), vstream.codec_context.name)
 
                 for packet in container.demux(vstream):
                     if self._stop.is_set():
@@ -194,7 +240,7 @@ class _WebRTCSession:
 
     async def _start_async(self) -> None:
         self.pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=ICE_SERVERS))
-        self.track = _RtspVideoTrack(self.rtsp_url, self.near_live_delay)
+        self.track = _RtspVideoTrack(self.rtsp_url, self.near_live_delay, camera_id=self.camera_id)
         self.pc.addTrack(self.track)
 
         offer = await self.pc.createOffer()

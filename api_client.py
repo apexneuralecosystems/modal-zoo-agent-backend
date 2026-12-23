@@ -150,3 +150,10 @@ class ApiClient:
         return self._request(
             "POST", f"/agent/deployments/{deployment_id}/mark-failed", json={"reason": reason},
         )
+
+    def get_mediamtx_download(self, os_folder: str, version: str) -> dict:
+        """Temporary download link for the MediaMTX build of this device
+        (os_folder e.g. 'windows-amd64' / 'mac-arm64'). The cloud presigns the S3
+        object, so the agent never holds S3 credentials.
+        Returns {"url": "...", "sha256": "...", "archive": "zip" | "tar.gz"}."""
+        return self._request("GET", "/agent/tools/mediamtx", params={"os": os_folder, "version": version})

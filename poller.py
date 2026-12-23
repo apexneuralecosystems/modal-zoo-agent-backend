@@ -17,8 +17,14 @@ import time
 from pathlib import Path
 
 from api_client import ApiClient
+import mediamtx_manager
 
 log = logging.getLogger("agent.poller")
+
+# A running worker is moved between MediaMTX and direct only after the new mode has
+# held this long. A quick MediaMTX restart doesn't need it (readers reconnect by
+# themselves) and must not restart every worker.
+MODE_SWITCH_AFTER_S = 30
 WORKER_PATH = str(Path(__file__).resolve().parent / "worker.py")
 HEATMAP_WORKER_PATH = str(Path(__file__).resolve().parent / "heatmap_worker.py")
 
@@ -115,7 +121,47 @@ class JobPoller:
         # dep_id -> {"count": int, "retry_at": float} while backing off, or
         # {"count": 5, "given_up": True} once we've stopped retrying.
         self.download_failures: dict[str, dict] = {}
+        # key -> "mediamtx" | "direct": how each running worker opens its camera.
+        self.methods: dict[str, str] = {}
+        # key -> ORIGINAL camera link of that running worker (for MediaMTX's video check).
+        self.sources: dict[str, str] = {}
         self._now = now_fn
+
+    # ------------------------------------------------------------------ MediaMTX routing
+    def _routed(self, key: str, job: dict, camera_id, kind: str) -> dict:
+        """Copy of the job/pipeline whose rtsp_url points at MediaMTX (or stays direct).
+        The ORIGINAL link is what gets hashed, so a MediaMTX switch is not a 'config change'."""
+        url = job.get("rtsp_url")
+        local, method = mediamtx_manager.route(url, camera_id=camera_id, kind=kind)
+        self.methods[key] = method
+        self.sources[key] = url
+        if local == url:
+            return job
+        out = dict(job)
+        out["rtsp_url"] = local
+        return out
+
+    def _needs_mode_switch(self, key: str, url, camera_id, kind: str) -> bool:
+        """True when a running worker should move between MediaMTX and direct:
+        the mode changed AND has held for MODE_SWITCH_AFTER_S (no flapping)."""
+        m = mediamtx_manager.get_manager()
+        if m is None or not url or m.mode_stable_for() < MODE_SWITCH_AFTER_S:
+            return False
+        _, method = m.route(url, camera_id=camera_id, kind=kind)
+        return method != self.methods.get(key, "direct")
+
+    def _sync_mediamtx(self, urls: set):
+        m = mediamtx_manager.get_manager()
+        if m is None:
+            return
+        try:
+            # Cameras a running worker reads through MediaMTX: if MediaMTX can't get their
+            # video, the manager tests and (only if direct works) sends them direct.
+            active = {m.path_name_for(self.sources[k]) for k in list(self.running)
+                      if self.methods.get(k) == "mediamtx" and self.sources.get(k)}
+            m.sync({m.path_name_for(u) for u in urls if u}, active)
+        except Exception as e:
+            log.warning("MediaMTX sync failed: %s", e)
 
     def _tail_worker(self, deployment_id: str, proc: subprocess.Popen, err_path: str):
         """Read worker stdout line-by-line and re-emit through the main logger."""
@@ -214,6 +260,8 @@ class JobPoller:
     def _kill(self, deployment_id: str):
         proc = self.running.pop(deployment_id, None)
         self.hashes.pop(deployment_id, None)
+        self.methods.pop(deployment_id, None)
+        self.sources.pop(deployment_id, None)
         self.download_failures.pop(deployment_id, None)
         if not proc:
             return
@@ -361,11 +409,12 @@ class JobPoller:
             # removes them from /agent/jobs (status → camera_offline).
             if dep_id in self.permanently_failed:
                 continue
-            new_hash = _pipeline_hash(pipeline)
+            new_hash = _pipeline_hash(pipeline)  # hash of the ORIGINAL camera link
+            cam_id = pipeline.get("camera_id")
             if dep_id not in self.running:
                 if self._should_hold_off(dep_id, new_hash):
                     continue
-                self._spawn(dep_id, pipeline)
+                self._spawn(dep_id, self._routed(dep_id, pipeline, cam_id, "model"))
                 self.hashes[dep_id] = new_hash
             elif self.hashes.get(dep_id) != new_hash:
                 # Fix #10: pipeline config changed (model, frame_interval,
@@ -373,19 +422,36 @@ class JobPoller:
                 # effect immediately instead of after the worker happens to die.
                 log.info("pipeline changed for dep=%s — restarting worker", dep_id)
                 self._kill(dep_id)
-                self._spawn(dep_id, pipeline)
+                self._spawn(dep_id, self._routed(dep_id, pipeline, cam_id, "model"))
+                self.hashes[dep_id] = new_hash
+            elif self._needs_mode_switch(dep_id, pipeline.get("rtsp_url"), cam_id, "model"):
+                log.info("dep=%s: camera route changed (MediaMTX <-> direct) — restarting worker", dep_id)
+                self._kill(dep_id)
+                self._spawn(dep_id, self._routed(dep_id, pipeline, cam_id, "model"))
                 self.hashes[dep_id] = new_hash
 
         for key, job in wanted_heatmaps.items():
             new_hash = _heatmap_hash(job)
+            cam_id = job.get("camera_id")
             if key not in self.running:
-                self._spawn_heatmap(key, job)
+                self._spawn_heatmap(key, self._routed(key, job, cam_id, "heatmap"))
                 self.hashes[key] = new_hash
             elif self.hashes.get(key) != new_hash:
                 log.info("heatmap config changed for %s — restarting worker", key)
                 self._kill(key)
-                self._spawn_heatmap(key, job)
+                self._spawn_heatmap(key, self._routed(key, job, cam_id, "heatmap"))
                 self.hashes[key] = new_hash
+            elif self._needs_mode_switch(key, job.get("rtsp_url"), cam_id, "heatmap"):
+                log.info("%s: camera route changed (MediaMTX <-> direct) — restarting worker", key)
+                self._kill(key)
+                self._spawn_heatmap(key, self._routed(key, job, cam_id, "heatmap"))
+                self.hashes[key] = new_hash
+
+        # Drop MediaMTX camera paths no job uses any more (live view / snapshot
+        # paths that are still being read are kept by the manager).
+        self._sync_mediamtx(
+            {p.get("rtsp_url") for p in wanted.values()} | {j.get("rtsp_url") for j in wanted_heatmaps.values()}
+        )
 
         all_wanted = set(wanted.keys()) | set(wanted_heatmaps.keys())
         for key in list(self.running.keys()):
